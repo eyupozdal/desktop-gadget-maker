@@ -26,7 +26,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QFileDialog,
+    QApplication, QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSlider, QSpinBox,
     QStackedWidget, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget,
@@ -45,7 +45,7 @@ SERVER_NAME = "DesktopGadgetMaker-7e0a2c4b"      # tek kopya çalışması için
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "DesktopGadgetMaker"
 RUNTIME_KEYS = ("pos", "active", "volume")       # çalışırken değişen, editörün ezmemesi gereken alanlar
-NO_DRAW_KEYS = {"pos", "active", "volume", "updated", "name", "autoplay", "layer"}
+NO_DRAW_KEYS = {"pos", "active", "volume", "updated", "name", "autoplay", "layer", "todos"}
 
 
 def resource_path(rel):
@@ -82,12 +82,13 @@ MATERIALS = [
 FINISHES = [("metal", "Metal"), ("mat", "Mat"), ("solid", "Düz"), ("neon", "Neon"), ("glass", "Buğlu")]
 
 KINDS = [("image", "Görsel"), ("text", "Metin"), ("audio", "Ses"),
-         ("clock", "Saat"), ("calendar", "Takvim"), ("gif", "GIF")]
+         ("clock", "Saat"), ("calendar", "Takvim"), ("todo", "Yapılacaklar"), ("gif", "GIF")]
 KIND_LABEL = dict(KINDS)
-BG_KINDS = {"text", "clock", "calendar", "audio"}          # arka planı (malzeme/düz renk) seçilebilenler
-FONT_KINDS = {"text", "clock", "calendar"}
+BG_KINDS = {"text", "clock", "calendar", "audio", "todo"}          # arka planı (malzeme/düz renk) seçilebilenler
+FONT_KINDS = {"text", "clock", "calendar", "todo"}
 KIND_SIZE = {"image": (300, 300), "text": (340, 200), "audio": (340, 200),
-             "clock": (320, 170), "calendar": (330, 320), "gif": (300, 300)}
+             "clock": (320, 170), "calendar": (330, 320), "todo": (300, 380), "gif": (300, 300)}
+DEFAULT_TEXT_SIZE = {"todo": 22}      # diğer türlerde varsayılan yazı boyutu 40
 
 SHAPES = [("rect", "Dikdörtgen"), ("circle", "Daire"), ("heart", "Kalp"), ("star", "Yıldız")]
 LAYERS = [("bottom", "Masaüstünde (pencerelerin arkasında)"), ("top", "Her zaman üstte")]
@@ -115,6 +116,8 @@ BTN_CSS = (
 
 ALIGN_C = Qt.AlignmentFlag.AlignCenter.value
 WRAP = Qt.TextFlag.TextWordWrap.value
+ALIGN_VL = Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignLeft.value
+ALIGN_VR = Qt.AlignmentFlag.AlignVCenter.value | Qt.AlignmentFlag.AlignRight.value
 FAMILIES = set()
 
 
@@ -582,6 +585,123 @@ def draw_calendar(p, inner, g, scale, now):
                 draw_fit_text(p, cell, str(day), g, faint if weekend else col, 0.55)
 
 
+def parse_todos(text):
+    """Editördeki metni görev listesine çevirir. Başında [x] ya da ✓ olan görev tamamlanmış sayılır."""
+    out = []
+    for line in text.splitlines():
+        t = line.strip()
+        if not t:
+            continue
+        done = False
+        if t.startswith("✓"):
+            done, t = True, t[1:].strip()
+        elif t.lower().startswith("[x]"):
+            done, t = True, t[3:].strip()
+        if t:
+            out.append({"text": t, "done": done})
+    return out
+
+
+def todos_to_text(todos):
+    return "\n".join(("[x] " if t.get("done") else "") + str(t.get("text", "")) for t in todos)
+
+
+def todo_metrics(inner, g, scale):
+    """Yapılacaklar gadget'ının yerleşimi. Çizim ve fare tıklaması aynı değerleri kullanır."""
+    pad = 12 * scale
+    area = inner.adjusted(pad, pad, -pad, -pad)
+    px = max(10, g.get("text_size", 22)) * scale
+    row_h = px * 1.8
+    head_h = row_h * 1.1
+    head = QRectF(area.x(), area.y(), area.width(), head_h)
+    side = head_h * 0.78
+    plus = QRectF(head.right() - side, head.y() + (head_h - side) / 2, side, side)
+    lst = QRectF(area.x(), head.bottom() + 4 * scale, area.width(),
+                 max(0.0, area.bottom() - head.bottom() - 4 * scale))
+    visible = max(1, int(lst.height() // row_h))
+    return area, head, plus, lst, row_h, visible, px
+
+
+def draw_todo(p, inner, g, scale, dyn):
+    col = QColor(g.get("text_color", "#f2f2f2"))
+    faint = QColor(col)
+    faint.setAlpha(120)
+    accent = QColor(g.get("cal_accent", GOLD))
+    on_accent = QColor(text_on(accent.name()))
+    todos = g.get("todos", [])
+    area, head, plus, lst, row_h, visible, px = todo_metrics(inner, g, scale)
+
+    # Başlık, tamamlanan sayısı ve + düğmesi
+    tf = make_font(g, px * 1.1)
+    tf.setBold(True)
+    p.setFont(tf)
+    p.setPen(col)
+    title_rect = QRectF(head.x(), head.y(), max(10.0, head.width() - plus.width() - 70 * scale), head.height())
+    title = QFontMetricsF(tf).elidedText(g.get("todo_title", "Yapılacaklar"), Qt.TextElideMode.ElideRight, title_rect.width())
+    p.drawText(title_rect, ALIGN_VL, title)
+    if todos:
+        done_n = sum(1 for t in todos if t.get("done"))
+        p.setFont(make_font(g, px * 0.85))
+        p.setPen(faint)
+        p.drawText(QRectF(plus.x() - 64 * scale, head.y(), 58 * scale, head.height()), ALIGN_VR, f"{done_n}/{len(todos)}")
+    p.setPen(Qt.NoPen)
+    p.setBrush(accent)
+    p.drawEllipse(plus)
+    p.setPen(QPen(on_accent, 2.2 * scale, Qt.SolidLine, Qt.RoundCap))
+    c = plus.center()
+    r = plus.width() * 0.22
+    p.drawLine(QPointF(c.x() - r, c.y()), QPointF(c.x() + r, c.y()))
+    p.drawLine(QPointF(c.x(), c.y() - r), QPointF(c.x(), c.y() + r))
+    sep = QColor(col)
+    sep.setAlpha(50)
+    p.setPen(QPen(sep, 1))
+    p.drawLine(QPointF(head.x(), head.bottom() + scale), QPointF(head.right(), head.bottom() + scale))
+
+    if not todos:
+        p.setFont(make_font(g, px * 0.9))
+        p.setPen(faint)
+        p.drawText(lst, ALIGN_C | WRAP, "Henüz görev yok.\n+ ile ekle")
+        return
+
+    n = len(todos)
+    offset = max(0, min(int(dyn.get("todo_offset", 0)), max(0, n - visible)))
+    for i in range(offset, min(n, offset + visible)):
+        t = todos[i]
+        done = bool(t.get("done"))
+        r_ = QRectF(lst.x(), lst.y() + (i - offset) * row_h, lst.width(), row_h)
+        box = row_h * 0.5
+        bx = QRectF(r_.x() + 2 * scale, r_.center().y() - box / 2, box, box)
+        if done:
+            p.setPen(Qt.NoPen)
+            p.setBrush(accent)
+        else:
+            p.setPen(QPen(col, 1.8 * scale))
+            p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(bx, 4 * scale, 4 * scale)
+        if done:
+            p.setPen(QPen(on_accent, 2.2 * scale, Qt.SolidLine, Qt.RoundCap))
+            a = QPointF(bx.x() + box * 0.22, bx.y() + box * 0.54)
+            b = QPointF(bx.x() + box * 0.43, bx.y() + box * 0.74)
+            c2 = QPointF(bx.x() + box * 0.80, bx.y() + box * 0.28)
+            p.drawLine(a, b)
+            p.drawLine(b, c2)
+        f = make_font(g, px)
+        f.setStrikeOut(done)
+        p.setFont(f)
+        p.setPen(faint if done else col)
+        text_rect = QRectF(bx.right() + 10 * scale, r_.y(), max(10.0, r_.right() - bx.right() - 12 * scale), r_.height())
+        txt = QFontMetricsF(f).elidedText(str(t.get("text", "")), Qt.TextElideMode.ElideRight, text_rect.width())
+        p.drawText(text_rect, ALIGN_VL, txt)
+
+    # Kaydırılabilir: yukarıda / aşağıda başka görevler varsa küçük ok göster
+    p.setFont(make_font(g, px * 0.8))
+    p.setPen(faint)
+    if offset > 0:
+        p.drawText(QRectF(lst.right() - 20 * scale, lst.y() - 2 * scale, 20 * scale, row_h * 0.6), ALIGN_C, "▲")
+    if offset + visible < n:
+        p.drawText(QRectF(lst.right() - 20 * scale, lst.bottom() - row_h * 0.6, 20 * scale, row_h * 0.6), ALIGN_C, "▼")
+
+
 # ---------------------------------------------------------------- Gadget çizimi (sabit + dinamik)
 def paint_static(p, rect, g, scale):
     """Çerçeve ve sabit arka plan. Önbelleğe alınan kısım."""
@@ -618,7 +738,7 @@ def paint_static(p, rect, g, scale):
 def paint_dynamic(p, rect, g, scale, dyn):
     """Zamanla ya da içerikle değişen kısım: metin, saat, takvim, GIF karesi."""
     kind = g["kind"]
-    if kind not in ("text", "clock", "calendar", "gif"):
+    if kind not in ("text", "clock", "calendar", "todo", "gif"):
         return
     outer, inner, ipath = shape_geometry(g, rect, scale)
     if inner.width() <= 2 or inner.height() <= 2:
@@ -636,6 +756,8 @@ def paint_dynamic(p, rect, g, scale, dyn):
         draw_clock(p, inner, g, scale, now)
     elif kind == "calendar":
         draw_calendar(p, inner, g, scale, now)
+    elif kind == "todo":
+        draw_todo(p, inner, g, scale, dyn)
     elif kind == "gif":
         draw_pixmap_fit(p, dyn.get("frame"), inner, g.get("fit", "contain"))
     p.restore()
@@ -698,6 +820,8 @@ def new_gadget(kind="text"):
         "clock_date": True,
         "cal_monday": True,
         "cal_accent": "#c9a45c",
+        "todos": [],
+        "todo_title": "Yapılacaklar",
         "frame": {"color": "#d4a84b", "finish": "metal", "width": 14},
         "bg": {"mode": "solid", "color": "#d4a84b", "finish": "mat", "solid": "#101318"},
         "size": [w, h],
@@ -977,6 +1101,7 @@ class Editor(QWidget):
         base.update(copy.deepcopy(data))
         self.s = base
         self.size_touched = tuple(self.s["size"]) != KIND_SIZE.get(self.s["kind"])
+        self.todos_dirty = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 18, 24, 18)
@@ -1103,6 +1228,39 @@ class Editor(QWidget):
         lv.addLayout(acc_row)
         self.cal_box = section("Takvim", cal_w)
         pl.addWidget(self.cal_box)
+
+        # Yapılacaklar
+        td_w = QWidget()
+        tdv = QVBoxLayout(td_w)
+        tdv.setContentsMargins(0, 0, 0, 0)
+        tdv.setSpacing(8)
+        self.todo_title = QLineEdit(self.s["todo_title"])
+        self.todo_title.setPlaceholderText("Başlık")
+        self.todo_title.textChanged.connect(lambda t: self.set_field("todo_title", t))
+        tdv.addWidget(self.todo_title)
+        self.todo_text = QPlainTextEdit(todos_to_text(self.s["todos"]))
+        self.todo_text.setPlaceholderText("Her satıra bir görev yaz")
+        self.todo_text.setFixedHeight(140)
+        self.todo_text.textChanged.connect(self.on_todo_text)
+        tdv.addWidget(self.todo_text)
+        tip = QLabel("Başına [x] yazılan görev tamamlanmış sayılır. Masaüstünde görevlere tıklayarak tik atabilir, "
+                     "+ düğmesiyle yeni görev ekleyebilirsin.")
+        tip.setObjectName("muted")
+        tip.setStyleSheet("font-size: 12px;")
+        tip.setWordWrap(True)
+        tdv.addWidget(tip)
+        acc2 = QHBoxLayout()
+        acc2.addWidget(QLabel("Vurgu rengi"))
+        self.acc_btn2 = QPushButton()
+        self.acc_btn2.setFixedSize(38, 30)
+        self.acc_btn2.setCursor(Qt.PointingHandCursor)
+        self.acc_btn2.clicked.connect(lambda _=False: self.pick_accent())
+        paint_color_btn(self.acc_btn2, self.s["cal_accent"])
+        acc2.addWidget(self.acc_btn2)
+        acc2.addStretch()
+        tdv.addLayout(acc2)
+        self.todo_box = section("Yapılacaklar", td_w)
+        pl.addWidget(self.todo_box)
 
         # Metin
         self.text_edit = QPlainTextEdit(self.s["text"])
@@ -1278,10 +1436,11 @@ class Editor(QWidget):
         self.au_box.setVisible(k == "audio")
         self.clock_box.setVisible(k == "clock")
         self.cal_box.setVisible(k == "calendar")
+        self.todo_box.setVisible(k == "todo")
         self.text_box.setVisible(k == "text")
         self.font_box.setVisible(k in FONT_KINDS or k == "audio")
         self.font_combo.setVisible(k in FONT_KINDS)
-        self.size_row.setVisible(k == "text")
+        self.size_row.setVisible(k in ("text", "todo"))
         self.bg_box.setVisible(k in BG_KINDS)
         mat_bg = self.s["bg"]["mode"] == "material"
         self.bg_material.setVisible(mat_bg)
@@ -1315,7 +1474,15 @@ class Editor(QWidget):
 
     # --- tür / kaynak
     def on_kind(self, i):
+        old_kind = self.s["kind"]
         self.s["kind"] = KINDS[i][0]
+        old_ts = DEFAULT_TEXT_SIZE.get(old_kind, 40)
+        if self.s["text_size"] == old_ts:        # yazı boyutu elle değiştirilmediyse türün varsayılanına geç
+            new_ts = DEFAULT_TEXT_SIZE.get(self.s["kind"], 40)
+            self.s["text_size"] = new_ts
+            self.size_spin.blockSignals(True)
+            self.size_spin.setValue(new_ts)
+            self.size_spin.blockSignals(False)
         if not self.size_touched:
             w, h = KIND_SIZE[self.s["kind"]]
             self.s["size"] = [w, h]
@@ -1392,6 +1559,11 @@ class Editor(QWidget):
         self.s["text"] = self.text_edit.toPlainText()
         self.refresh_ui()
 
+    def on_todo_text(self):
+        self.s["todos"] = parse_todos(self.todo_text.toPlainText())
+        self.todos_dirty = True
+        self.refresh_ui()
+
     def pick_text_color(self):
         c = QColorDialog.getColor(QColor(self.s["text_color"]), self, "Yazı rengi")
         if c.isValid():
@@ -1403,6 +1575,7 @@ class Editor(QWidget):
         if c.isValid():
             self.s["cal_accent"] = c.name()
             paint_color_btn(self.acc_btn, c.name())
+            paint_color_btn(self.acc_btn2, c.name())
             self.refresh_ui()
 
     # --- çerçeve
@@ -1463,6 +1636,8 @@ class Editor(QWidget):
             for k in RUNTIME_KEYS:
                 if k in cur:
                     self.s[k] = cur[k]
+            if not self.todos_dirty and "todos" in cur:      # masaüstünde atılan tikler kaybolmasın
+                self.s["todos"] = cur["todos"]
         write_gadget(self.s)
         self.saved.emit(self.s["id"])
         self.closed.emit()
@@ -1521,6 +1696,63 @@ class MainWindow(QMainWindow):
             self.list_page.refresh()
 
 
+# ---------------------------------------------------------------- Hızlı yazı girişi (yapılacaklar için)
+class QuickInput(QDialog):
+    """Görev eklemek/düzenlemek için küçük pencere. Görev çubuğunda görünmez."""
+
+    def __init__(self, title, initial, ok_text):
+        super().__init__(None, Qt.Tool | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setObjectName("quick")
+        self.setStyleSheet(f"QDialog#quick {{ background: {PANEL}; border: 1px solid {GOLD}; border-radius: 10px; }}")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(8)
+        lbl = QLabel(title)
+        lbl.setStyleSheet("font-weight: bold;")
+        v.addWidget(lbl)
+        self.edit = QLineEdit(initial)
+        self.edit.setMinimumWidth(320)
+        self.edit.returnPressed.connect(self.accept)
+        v.addWidget(self.edit)
+        row = QHBoxLayout()
+        row.addStretch()
+        cancel = QPushButton("İptal")
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton(ok_text)
+        ok.setObjectName("primary")
+        ok.clicked.connect(self.accept)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        v.addLayout(row)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self.focus_edit)
+
+    def focus_edit(self):
+        self.raise_()
+        self.activateWindow()
+        self.edit.setFocus()
+        self.edit.selectAll()
+
+
+def ask_text(anchor, title, initial="", ok_text="Ekle"):
+    """Gadget'ın yanında küçük bir giriş kutusu açar. İptal edilirse None döner."""
+    dlg = QuickInput(title, initial, ok_text)
+    dlg.adjustSize()
+    scr = QGuiApplication.screenAt(anchor.frameGeometry().center()) or QGuiApplication.primaryScreen()
+    geo = scr.availableGeometry()
+    pos = anchor.frameGeometry().topLeft() + QPoint(16, 16)
+    x = max(geo.left(), min(pos.x(), geo.right() - dlg.width()))
+    y = max(geo.top(), min(pos.y(), geo.bottom() - dlg.height()))
+    dlg.move(x, y)
+    ok = dlg.exec() == QDialog.DialogCode.Accepted
+    text = dlg.edit.text().strip()
+    dlg.deleteLater()
+    return text if ok and text else None
+
+
 # ---------------------------------------------------------------- Masaüstü gadget penceresi
 class GadgetWindow(QWidget):
     """Masaüstündeki gadget. Görev çubuğunda görünmez. Sürüklenerek taşınır, sağ tık menüsü vardır."""
@@ -1535,7 +1767,12 @@ class GadgetWindow(QWidget):
         self.d = d
         self.controller = controller
         self.renderer = Renderer(d)
-        self._drag = None
+        self._press = None
+        self._press_off = QPoint(0, 0)
+        self._moved = False
+        self._target = None
+        self.todo_offset = 0
+        self.d.setdefault("todos", [])
         self.movie = None
         self.player = None
         self.audio_out = None
@@ -1716,7 +1953,7 @@ class GadgetWindow(QWidget):
         try:
             frame = self.movie.currentPixmap() if self.movie is not None else None
             self.renderer.paint(p, QRectF(self.rect()), 1.0, self.devicePixelRatioF(),
-                                {"now": datetime.now(), "frame": frame})
+                                {"now": datetime.now(), "frame": frame, "todo_offset": self.todo_offset})
         except Exception:
             traceback.print_exc()
         finally:
@@ -1724,28 +1961,118 @@ class GadgetWindow(QWidget):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton:
-            self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self._press = e.globalPosition().toPoint()
+            self._press_off = self._press - self.frameGeometry().topLeft()
+            self._moved = False
+            self._target = self.todo_target(e.position())
             e.accept()
 
     def mouseMoveEvent(self, e):
-        if self._drag is not None and (e.buttons() & Qt.LeftButton):
-            self.move(e.globalPosition().toPoint() - self._drag)
+        if self._press is not None and (e.buttons() & Qt.LeftButton):
+            gp = e.globalPosition().toPoint()
+            if not self._moved and (gp - self._press).manhattanLength() >= 4:
+                self._moved = True           # küçük titremeler tıklamayı bozmasın
+            if self._moved:
+                self.move(gp - self._press_off)
 
     def mouseReleaseEvent(self, e):
-        if self._drag is not None:
-            self._drag = None
+        if self._press is None or e.button() != Qt.LeftButton:
+            return
+        moved, target = self._moved, self._target
+        self._press = None
+        self._target = None
+        self._moved = False
+        if moved:
             save_field(self.d["id"], "pos", [self.x(), self.y()])
             self.send_back()
+        elif target is not None:
+            self.todo_click(target)
+
+    def wheelEvent(self, e):
+        if self.d["kind"] == "todo":
+            self.todo_offset += -1 if e.angleDelta().y() > 0 else 1
+            self.clamp_offset()
+            self.update()
+            e.accept()
+
+    # --- yapılacaklar
+    def todo_geometry(self):
+        outer, inner, ipath = shape_geometry(self.d, QRectF(self.rect()), 1.0)
+        return todo_metrics(inner, self.d, 1.0)
+
+    def todo_target(self, pos):
+        """Tıklanan nokta: ("add", None), ("item", sıra) ya da None."""
+        if self.d["kind"] != "todo":
+            return None
+        area, head, plus, lst, row_h, visible, px = self.todo_geometry()
+        if plus.contains(pos):
+            return ("add", None)
+        if lst.contains(pos):
+            idx = self.todo_offset + int((pos.y() - lst.y()) // row_h)
+            if 0 <= idx < len(self.d["todos"]) and idx < self.todo_offset + visible:
+                return ("item", idx)
+        return None
+
+    def todo_save(self):
+        save_field(self.d["id"], "todos", self.d["todos"])
+        self.update()
+
+    def clamp_offset(self, to_end=False):
+        visible = self.todo_geometry()[5]
+        max_off = max(0, len(self.d["todos"]) - visible)
+        self.todo_offset = max_off if to_end else max(0, min(self.todo_offset, max_off))
+
+    def todo_click(self, target):
+        kind, idx = target
+        if kind == "add":
+            self.todo_add()
+        else:
+            t = self.d["todos"][idx]
+            t["done"] = not t.get("done")
+            self.todo_save()
+
+    def todo_add(self):
+        text = ask_text(self, "Yeni görev")
+        if text:
+            self.d["todos"].append({"text": text, "done": False})
+            self.clamp_offset(to_end=True)
+            self.todo_save()
+
+    def todo_edit(self, idx):
+        if 0 <= idx < len(self.d["todos"]):
+            text = ask_text(self, "Görevi düzenle", self.d["todos"][idx]["text"], "Kaydet")
+            if text:
+                self.d["todos"][idx]["text"] = text
+                self.todo_save()
+
+    def todo_delete(self, idx):
+        if 0 <= idx < len(self.d["todos"]):
+            del self.d["todos"][idx]
+            self.clamp_offset()
+            self.todo_save()
+
+    def todo_clear_done(self):
+        self.d["todos"] = [t for t in self.d["todos"] if not t.get("done")]
+        self.clamp_offset()
+        self.todo_save()
 
     def contextMenuEvent(self, e):
         menu = QMenu(self)
-        a_open = menu.addAction("Gadget Oluşturucu'yu aç")
-        a_close = menu.addAction("Masaüstünden kaldır")
-        act = menu.exec(e.globalPos())
-        if act == a_open:
-            self.controller.show_manager()
-        elif act == a_close:
-            self.controller.close_gadget(self.d["id"])
+        acts = {}
+        if self.d["kind"] == "todo":
+            target = self.todo_target(QPointF(e.pos()))
+            if target is not None and target[0] == "item":
+                acts[menu.addAction("Görevi düzenle")] = lambda i=target[1]: self.todo_edit(i)
+                acts[menu.addAction("Görevi sil")] = lambda i=target[1]: self.todo_delete(i)
+                menu.addSeparator()
+            acts[menu.addAction("Yeni görev ekle")] = self.todo_add
+            acts[menu.addAction("Tamamlananları temizle")] = self.todo_clear_done
+            menu.addSeparator()
+        acts[menu.addAction("Gadget Oluşturucu'yu aç")] = self.controller.show_manager
+        acts[menu.addAction("Masaüstünden kaldır")] = lambda: self.controller.close_gadget(self.d["id"])
+        chosen = menu.exec(e.globalPos())
+        if chosen is not None and chosen in acts:
+            QTimer.singleShot(0, acts[chosen])      # menü kapandıktan sonra çalıştır
 
 
 # ---------------------------------------------------------------- Denetleyici (tek süreç, tepsi simgesi)
